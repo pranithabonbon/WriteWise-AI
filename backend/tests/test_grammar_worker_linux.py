@@ -1,0 +1,128 @@
+"""Linux process-group integration coverage for the real worker launcher."""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import psutil
+import pytest
+
+from app.services.grammar_analyzer import GrammarAnalyzer
+
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux process-group integration tests")
+
+
+FAKE_LANGUAGE_TOOL = r'''
+import json
+import os
+import subprocess
+import sys
+import time
+
+TRACE = os.environ["WRITEWISE_FAKE_LT_TRACE"]
+MODE = os.environ["WRITEWISE_FAKE_LT_MODE"]
+
+class LanguageTool:
+    def __init__(self, language):
+        child_code = "import ctypes,time; ctypes.CDLL(None).prctl(15,b'java',0,0,0); time.sleep(90)"
+        self._server = subprocess.Popen([sys.executable, "-c", child_code])
+        with open(TRACE, "w", encoding="utf-8") as stream:
+            json.dump({
+                "worker_pid": os.getpid(),
+                "worker_pgid": os.getpgid(0),
+                "java_pid": self._server.pid,
+                "java_pgid": os.getpgid(self._server.pid),
+            }, stream)
+            stream.flush()
+        if MODE == "init_hang":
+            time.sleep(90)
+
+    def check(self, text):
+        if MODE == "check_hang":
+            time.sleep(90)
+        return []
+
+    def close(self):
+        if self._server.poll() is None:
+            self._server.terminate()
+        self._server.wait(timeout=3)
+'''
+
+
+def install_fake_language_tool(monkeypatch, tmp_path, mode):
+    fake_package = tmp_path / "fake_package"
+    fake_package.mkdir()
+    (fake_package / "language_tool_python.py").write_text(FAKE_LANGUAGE_TOOL, encoding="utf-8")
+    backend_root = Path(__file__).resolve().parents[1]
+    existing = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [str(fake_package), str(backend_root), existing])))
+    trace_path = tmp_path / "process_group.json"
+    monkeypatch.setenv("WRITEWISE_FAKE_LT_TRACE", str(trace_path))
+    monkeypatch.setenv("WRITEWISE_FAKE_LT_MODE", mode)
+    return trace_path
+
+
+def read_trace(path):
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+        time.sleep(0.02)
+    pytest.fail("fake LanguageTool child did not write its process-group trace")
+
+
+def assert_process_group_gone(pgid):
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        live_members = []
+        for process in psutil.process_iter(["pid", "status"]):
+            try:
+                if os.getpgid(process.info["pid"]) == pgid and process.info["status"] != psutil.STATUS_ZOMBIE:
+                    live_members.append(process.info["pid"])
+            except (ProcessLookupError, psutil.NoSuchProcess, PermissionError):
+                continue
+        if not live_members:
+            return
+        time.sleep(0.02)
+    pytest.fail(f"orphan process-group members remain: {live_members}")
+
+
+def test_linux_worker_starts_successfully_and_java_child_shares_its_group(monkeypatch, tmp_path):
+    trace_path = install_fake_language_tool(monkeypatch, tmp_path, "success")
+    result = GrammarAnalyzer().analyze("A sentence.")
+    trace = read_trace(trace_path)
+
+    assert result["available"] is True
+    assert result["errors"] == []
+    assert trace["worker_pgid"] == trace["worker_pid"]
+    assert trace["java_pgid"] == trace["worker_pgid"]
+    assert_process_group_gone(trace["worker_pgid"])
+
+
+def test_linux_initialization_timeout_kills_group_and_releases_lock(monkeypatch, tmp_path):
+    trace_path = install_fake_language_tool(monkeypatch, tmp_path, "init_hang")
+    monkeypatch.setattr("app.services.grammar_analyzer.INITIALIZATION_TIMEOUT_SECONDS", 1.5)
+
+    result = GrammarAnalyzer().analyze("A sentence.")
+    trace = read_trace(trace_path)
+    assert result["available"] is False
+    assert_process_group_gone(trace["worker_pgid"])
+
+    install_fake_language_tool(monkeypatch, tmp_path, "success")
+    assert GrammarAnalyzer().analyze("A later sentence.")["available"] is True
+
+
+def test_linux_check_timeout_kills_group_and_releases_lock(monkeypatch, tmp_path):
+    trace_path = install_fake_language_tool(monkeypatch, tmp_path, "check_hang")
+    monkeypatch.setattr("app.services.grammar_analyzer.CHECK_TIMEOUT_SECONDS", 1.5)
+
+    result = GrammarAnalyzer().analyze("A sentence.")
+    trace = read_trace(trace_path)
+    assert result["available"] is False
+    assert_process_group_gone(trace["worker_pgid"])
+
+    install_fake_language_tool(monkeypatch, tmp_path, "success")
+    assert GrammarAnalyzer().analyze("A later sentence.")["available"] is True

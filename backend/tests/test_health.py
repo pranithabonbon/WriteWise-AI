@@ -38,7 +38,7 @@ def test_health_does_not_initialize_language_tool(client, monkeypatch):
         raise AssertionError("Health checks must not start LanguageTool")
 
     monkeypatch.setattr(
-        "app.services.grammar_analyzer.language_tool_python.LanguageTool",
+        "app.services.grammar_analyzer.GrammarAnalyzer._run_worker",
         unexpected_initialization,
     )
 

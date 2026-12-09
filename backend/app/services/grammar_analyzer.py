@@ -1,36 +1,31 @@
-"""Grammar and spelling analysis using a persistent LanguageTool install."""
+"""Grammar analysis isolated from the web worker process."""
 
+import json
 import logging
 import os
+import queue
+import subprocess
+import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
 
-# Reuse a known local cache when it exists. Clean hosts (including Render) can
-# otherwise let language_tool_python download its pinned-by-package default
-# into LTP_PATH; setting LTP_JAR_DIR_PATH to a nonexistent local path disables
-# that downloader and makes grammar checking unavailable permanently.
-_default_cache = Path.home() / ".cache" / "language_tool_python"
-_cache_root = Path(os.environ.get("LTP_PATH", _default_cache)).expanduser()
-_configured_install = os.environ.get("WRITEWISE_LANGUAGETOOL_JAR_DIR")
-_preferred_install = Path(
-    _configured_install or _cache_root / "LanguageTool-6.9-SNAPSHOT"
-).expanduser()
-if _configured_install:
-    _cached_install = _preferred_install
-elif _preferred_install.is_dir():
-    _cached_install = _preferred_install
-else:
-    _cached_install = next(iter(sorted(
-        (path for path in _cache_root.glob("LanguageTool-*") if path.is_dir()),
-        reverse=True,
-    )), None)
-os.environ.setdefault("LTP_PATH", str(_cache_root))
-if _cached_install is not None:
-    os.environ.setdefault("LTP_JAR_DIR_PATH", str(_cached_install))
+import psutil
 
-import language_tool_python
+if os.name == "nt":
+    import msvcrt
+
+from app.utils.writing_contexts import WRITING_CONTEXTS
 
 logger = logging.getLogger(__name__)
+
+INITIALIZATION_TIMEOUT_SECONDS = 20
+CHECK_TIMEOUT_SECONDS = 25
+TERMINATION_GRACE_SECONDS = 3
+LOCK_PATH = Path(tempfile.gettempdir()) / "writewise-ai-languagetool.lock"
+_thread_lock = threading.Lock()
+
 TECHNICAL_TERMS = {
     "anthropic", "api", "cuda", "docker", "flask", "gemini", "graphql",
     "http", "https", "javascript", "jwt", "kafka", "kubernetes",
@@ -40,60 +35,84 @@ TECHNICAL_TERMS = {
 }
 
 
-class GrammarAnalyzer:
-    """Analyze grammar, spelling, punctuation, and writing mistakes."""
+def unavailable_result(message="Grammar checking is unavailable right now. Other writing analysis results are still available."):
+    return {
+        "available": False,
+        "error_count": None,
+        "possible_error_count": 0,
+        "style_suggestion_count": 0,
+        "ignored_name_or_term_count": 0,
+        "errors": [],
+        "message": message,
+    }
 
-    _shared_tool = None
-    _shared_language = None
-    _initialization_lock = threading.Lock()
-    _check_lock = threading.Lock()
+
+class _AnalysisLock:
+    """Nonblocking thread and OS lock (flock on Linux, byte lock on Windows)."""
+
+    def __init__(self):
+        self._file = None
+        self._thread_acquired = False
+
+    def acquire(self):
+        if not _thread_lock.acquire(blocking=False):
+            return False
+        self._thread_acquired = True
+        try:
+            LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+            self._file = LOCK_PATH.open("a+b")
+            if os.name == "nt":
+                self._file.seek(0, os.SEEK_END)
+                if self._file.tell() == 0:
+                    self._file.write(b"\0")
+                    self._file.flush()
+                self._file.seek(0)
+                try:
+                    msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    self.release()
+                    return False
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(self._file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.release()
+                    return False
+            return True
+        except Exception:
+            self.release()
+            raise
+
+    def release(self):
+        try:
+            if self._file is not None:
+                try:
+                    if os.name == "nt":
+                        self._file.seek(0)
+                        msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                self._file.close()
+                self._file = None
+        finally:
+            if self._thread_acquired:
+                _thread_lock.release()
+                self._thread_acquired = False
+
+
+class GrammarAnalyzer:
+    """Run LanguageTool in a bounded, disposable worker process."""
 
     def __init__(self, language="en-US"):
         self.language = language
-        # LanguageTool stays uninitialized until analyze() receives text.
-
-    @classmethod
-    def _get_tool(cls, language):
-        """Initialize LanguageTool once, reusing it for later requests."""
-        if cls._shared_tool is not None and cls._shared_language == language:
-            return cls._shared_tool
-
-        with cls._initialization_lock:
-            if cls._shared_tool is not None and cls._shared_language == language:
-                return cls._shared_tool
-
-            jar_dir = os.environ.get("LTP_JAR_DIR_PATH")
-            if jar_dir and not Path(jar_dir).is_dir():
-                raise FileNotFoundError(f"LanguageTool cache directory was not found: {jar_dir}")
-            # Without an explicit cache, language_tool_python downloads into
-            # LTP_PATH. Production images warm that cache during the build.
-            tool = language_tool_python.LanguageTool(language)
-            cls._shared_tool = tool
-            cls._shared_language = language
-            return tool
-
-    @classmethod
-    def _discard_tool(cls, tool):
-        """Clear a failed server so the next request can retry initialization."""
-        with cls._initialization_lock:
-            if cls._shared_tool is tool:
-                cls._shared_tool = None
-                cls._shared_language = None
-                try:
-                    tool.close()
-                except Exception:
-                    logger.debug("Error closing failed LanguageTool instance", exc_info=True)
 
     def analyze(self, text, context="General"):
-        """Return grammar findings independent of context, or an unavailable result.
-
-        LanguageTool's grammar and spelling classifications describe rule matches,
-        not writing style. Context is accepted for a consistent analyzer interface;
-        context-specific style guidance is produced by the recommendation service.
-        """
         if not isinstance(text, str):
             raise TypeError("Text must be a string.")
-
         if not text.strip():
             return {
                 "available": True,
@@ -104,79 +123,220 @@ class GrammarAnalyzer:
                 "errors": [],
                 "message": "No text provided for analysis.",
             }
+        if context not in WRITING_CONTEXTS:
+            raise ValueError("Unsupported writing context.")
 
-        # Serializing checks keeps the embedded server safe for concurrent API
-        # requests and prevents one failed request from closing another's tool.
-        with self._check_lock:
-            tool = None
-            try:
-                tool = self._get_tool(self.language)
-                matches = tool.check(text)
-            except Exception as error:
-                if tool is not None:
-                    self._discard_tool(tool)
-                logger.warning("LanguageTool grammar check unavailable: %s", error)
-                return {
-                    "available": False,
-                    "error_count": None,
-                    "possible_error_count": 0,
-                    "style_suggestion_count": 0,
-                    "ignored_name_or_term_count": 0,
-                    "errors": [],
-                    "message": (
-                        "Grammar checking is unavailable right now. "
-                        "Other writing analysis results are still available."
-                    ),
-                }
+        guard = _AnalysisLock()
+        if not guard.acquire():
+            logger.warning("LanguageTool worker busy; returning grammar unavailable")
+            return unavailable_result()
 
-        errors = []
-        ignored_name_or_term_count = 0
-        for match in matches:
-            issue_type = str(getattr(match, "ruleIssueType", "") or "").lower()
-            raw_category = getattr(match, "category", "")
-            category = getattr(raw_category, "name", raw_category)
-            if issue_type == "style" or str(category).lower() == "style":
-                classification = "style_suggestion"
-            elif issue_type == "grammar":
-                classification = "grammar_error"
-            else:
-                # Spelling, typography, and unknown rules need human review;
-                # LanguageTool alone cannot reliably distinguish names/terms.
-                classification = "possible_error"
+        try:
+            return self._run_worker(text)
+        except Exception:
+            logger.exception("LanguageTool worker failed unexpectedly")
+            return unavailable_result()
+        finally:
+            guard.release()
 
-            offset = int(getattr(match, "offset", 0) or 0)
-            length = int(getattr(match, "errorLength", 0) or 0)
-            excerpt = text[offset:offset + length]
-            if (issue_type in ("misspelling", "typographical")
-                    and self._likely_name_or_technical_term(text, offset, excerpt)):
-                ignored_name_or_term_count += 1
-                continue
-            errors.append({
-                "message": match.message,
-                "rule_id": match.ruleId,
-                "category": str(category),
-                "error_type": issue_type,
-                "classification": classification,
-                "confidence": "review" if classification == "possible_error" else "rule-based",
-                "offset": offset,
-                "length": length,
-                "context": match.context,
-                "suggestions": match.replacements[:5],
-                "matched_text": excerpt,
-            })
-
-        definite_count = sum(item["classification"] == "grammar_error" for item in errors)
-        possible_count = sum(item["classification"] == "possible_error" for item in errors)
-        style_count = sum(item["classification"] == "style_suggestion" for item in errors)
-        return {
-            "available": True,
-            "error_count": definite_count,
-            "possible_error_count": possible_count,
-            "style_suggestion_count": style_count,
-            "ignored_name_or_term_count": ignored_name_or_term_count,
-            "errors": errors,
-            "message": f"Grammar check found {definite_count} likely grammar error(s), {possible_count} item(s) to review, and {style_count} style suggestion(s).",
+    def _run_worker(self, text):
+        command = [sys.executable, "-m", "app.services.grammar_worker"]
+        creation_options = {"start_new_session": True} if os.name == "posix" else {
+            "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         }
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,
+            text=True,
+            bufsize=1,
+            **creation_options,
+        )
+        events = queue.Queue()
+
+        def read_events():
+            try:
+                for line in process.stdout:
+                    events.put(line)
+            finally:
+                events.put(None)
+
+        threading.Thread(target=read_events, daemon=True).start()
+        stage = "initialization"
+        deadline = time.monotonic() + INITIALIZATION_TIMEOUT_SECONDS
+        java_pids = []
+        final_result = None
+        try:
+            process.stdin.write(json.dumps({"text": text, "language": self.language}) + "\n")
+            process.stdin.close()
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"LanguageTool {stage} exceeded {self._timeout_for(stage)} seconds")
+                try:
+                    line = events.get(timeout=min(remaining, 0.2))
+                except queue.Empty:
+                    if process.poll() is not None:
+                        raise RuntimeError(f"LanguageTool worker exited unexpectedly (exit_code={process.returncode})")
+                    continue
+                if line is None:
+                    if process.poll() is not None:
+                        raise RuntimeError(f"LanguageTool worker exited unexpectedly (exit_code={process.returncode})")
+                    continue
+                event = json.loads(line)
+                event_type = event.get("event")
+                if event_type == "init_started":
+                    logger.info("LanguageTool initialization started (worker_pid=%s)", process.pid)
+                elif event_type == "init_completed":
+                    java_processes = event.get("java_processes", [])
+                    logger.info(
+                        "LanguageTool initialization completed (duration_ms=%s, worker_pid=%s, java_processes=%s)",
+                        event.get("duration_ms"), process.pid, java_processes,
+                    )
+                    java_pids = [item.get("pid") for item in java_processes if item.get("pid")]
+                    process.grammar_java_pids = java_pids
+                    stage = "check"
+                    deadline = time.monotonic() + CHECK_TIMEOUT_SECONDS
+                elif event_type == "check_started":
+                    logger.info("LanguageTool grammar check started (java_pids=%s)", java_pids)
+                elif event_type == "check_completed":
+                    logger.info("LanguageTool grammar check completed (duration_ms=%s)", event.get("duration_ms"))
+                    final_result = event.get("result")
+                elif event_type == "worker_done":
+                    status = event.get("java_exit_status", {})
+                    logger.info("LanguageTool Java process exit status (status=%s)", status)
+                    break
+                elif event_type == "failed":
+                    failed_java = event.get("java_processes", [])
+                    if failed_java:
+                        java_pids = [item.get("pid") for item in failed_java if item.get("pid")]
+                        process.grammar_java_pids = java_pids
+                    logger.error(
+                        "LanguageTool %s failed (exception_type=%s, detail=%s, traceback=%s, java_pids=%s, java_exit_status=%s)",
+                        event.get("stage"), event.get("exception_type"), event.get("detail"),
+                        event.get("traceback"), java_pids, event.get("java_exit_status"),
+                    )
+                    try:
+                        process.wait(timeout=TERMINATION_GRACE_SECONDS)
+                        logger.error("LanguageTool worker exited after failure (worker_exit_code=%s)", process.returncode)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    self._terminate_worker(process)
+                    return unavailable_result()
+
+            process.wait(timeout=TERMINATION_GRACE_SECONDS)
+            self._terminate_worker(process)  # Verify Java descendants were closed as well.
+            if process.returncode != 0:
+                logger.error("LanguageTool worker exited after result (exit_code=%s)", process.returncode)
+                return unavailable_result()
+            return final_result if isinstance(final_result, dict) else unavailable_result()
+        except (TimeoutError, RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            logger.error(
+                "LanguageTool %s failed (worker_pid=%s, worker_exit_code=%s, java_pids=%s, detail=%s)",
+                stage, process.pid, process.poll(), java_pids, error,
+            )
+            self._terminate_worker(process)
+            return unavailable_result()
+
+    @staticmethod
+    def _timeout_for(stage):
+        return INITIALIZATION_TIMEOUT_SECONDS if stage == "initialization" else CHECK_TIMEOUT_SECONDS
+
+    @staticmethod
+    def _terminate_worker(process):
+        """Kill the worker and its Java process group/tree, then verify cleanup."""
+        pid = process.pid
+        if os.name == "posix":
+            import signal
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=TERMINATION_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+            deadline = time.monotonic() + TERMINATION_GRACE_SECONDS
+            remaining = []
+            while time.monotonic() < deadline:
+                remaining = []
+                for item in psutil.process_iter(["pid", "status"]):
+                    try:
+                        if os.getpgid(item.info["pid"]) == pid and item.info["status"] != psutil.STATUS_ZOMBIE:
+                            remaining.append(item.info["pid"])
+                    except (ProcessLookupError, psutil.NoSuchProcess, PermissionError):
+                        continue
+                if not remaining:
+                    logger.info("LanguageTool worker process group cleaned (pgid=%s, worker_exit_code=%s)", pid, process.returncode)
+                    return
+                time.sleep(0.05)
+            if remaining:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=TERMINATION_GRACE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    logger.error("LanguageTool worker did not exit after SIGKILL (pgid=%s)", pid)
+                verify_deadline = time.monotonic() + TERMINATION_GRACE_SECONDS
+                while time.monotonic() < verify_deadline:
+                    remaining = []
+                    for item in psutil.process_iter(["pid", "status"]):
+                        try:
+                            if os.getpgid(item.info["pid"]) == pid and item.info["status"] != psutil.STATUS_ZOMBIE:
+                                remaining.append(item.info["pid"])
+                        except (ProcessLookupError, psutil.NoSuchProcess, PermissionError):
+                            continue
+                    if not remaining:
+                        logger.info("LanguageTool process group cleaned after SIGKILL (pgid=%s, worker_exit_code=%s)", pid, process.returncode)
+                        return
+                    time.sleep(0.05)
+                logger.error("LanguageTool process group still has live members after SIGKILL (pgid=%s, pids=%s)", pid, remaining)
+            return
+
+        # Windows development fallback: terminate descendants before the worker.
+        try:
+            root = psutil.Process(pid)
+            descendants = root.children(recursive=True)
+        except psutil.NoSuchProcess:
+            descendants = []
+        for child_pid in getattr(process, "grammar_java_pids", []):
+            try:
+                candidate = psutil.Process(child_pid)
+                if "java" not in candidate.name().lower():
+                    continue
+                if candidate not in descendants:
+                    descendants.append(candidate)
+            except psutil.NoSuchProcess:
+                continue
+        for child in descendants:
+            try:
+                child.terminate()
+            except psutil.NoSuchProcess:
+                pass
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except (OSError, psutil.Error):
+                pass
+        processes = list(descendants)
+        if psutil.pid_exists(pid):
+            processes.append(psutil.Process(pid))
+        _, alive = psutil.wait_procs(processes, timeout=TERMINATION_GRACE_SECONDS)
+        for item in alive:
+            try:
+                item.kill()
+            except psutil.NoSuchProcess:
+                pass
+        _, alive = psutil.wait_procs(alive, timeout=TERMINATION_GRACE_SECONDS)
+        if alive:
+            logger.error("LanguageTool worker process tree still has live members (pid=%s, pids=%s)",
+                         pid, [item.pid for item in alive])
+        else:
+            logger.info("LanguageTool worker process tree cleanup verified (pid=%s, worker_exit_code=%s)",
+                        pid, process.poll())
 
     @staticmethod
     def _likely_name_or_technical_term(text, offset, excerpt):
@@ -185,25 +345,17 @@ class GrammarAnalyzer:
             return False
         if token.lower() in TECHNICAL_TERMS:
             return True
-        if any(character.isdigit() for character in token) or token.isupper() or ("-" in token and any(character.isupper() for character in token)):
+        if any(character.isdigit() for character in token) or token.isupper() or (
+            "-" in token and any(character.isupper() for character in token)
+        ):
             return True
-        # A title-cased word mid-sentence is more likely a name than a typo.
         prefix = text[:offset].rstrip()
         begins_sentence = not prefix or prefix[-1] in ".!?\n"
         return bool(not begins_sentence and token[:1].isupper() and token[1:].islower())
 
     def close(self):
-        """Keep the shared LanguageTool process alive between analyses."""
+        """LanguageTool workers are closed after each isolated analysis."""
 
     @classmethod
     def shutdown(cls):
-        """Explicitly shut down LanguageTool when the application stops."""
-        with cls._check_lock:
-            with cls._initialization_lock:
-                if cls._shared_tool is not None:
-                    try:
-                        cls._shared_tool.close()
-                    except Exception:
-                        logger.debug("Error closing LanguageTool", exc_info=True)
-                    cls._shared_tool = None
-                    cls._shared_language = None
+        """No persistent LanguageTool process is kept by this analyzer."""

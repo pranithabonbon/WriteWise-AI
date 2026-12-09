@@ -1,146 +1,289 @@
-"""LanguageTool lifecycle tests; no Java process or download is started."""
+"""Isolated LanguageTool lifecycle tests; no Java process or download is started."""
 
-from app.services.grammar_analyzer import GrammarAnalyzer
-from app.services.writing_score_calculator import WritingScoreCalculator
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
 from types import SimpleNamespace
 
+import pytest
 
-def reset_shared_tool(monkeypatch):
-    monkeypatch.setattr(GrammarAnalyzer, "_shared_tool", None)
-    monkeypatch.setattr(GrammarAnalyzer, "_shared_language", None)
-
-
-def test_language_tool_is_lazy_and_reused(monkeypatch):
-    reset_shared_tool(monkeypatch)
-    instances = []
-
-    class FakeTool:
-        def __init__(self, language):
-            self.language = language
-            self.check_count = 0
-            instances.append(self)
-
-        def check(self, text):
-            self.check_count += 1
-            return []
-
-    monkeypatch.setattr("app.services.grammar_analyzer.language_tool_python.LanguageTool", FakeTool)
-    first = GrammarAnalyzer()
-    second = GrammarAnalyzer()
-
-    assert instances == []
-    assert first.analyze(" ")["error_count"] == 0
-    assert instances == []
-
-    assert first.analyze("A sentence.")["available"] is True
-    assert second.analyze("Another sentence.")["available"] is True
-    assert len(instances) == 1
-    assert instances[0].check_count == 2
+from app.services.grammar_analyzer import (
+    GrammarAnalyzer,
+    _AnalysisLock,
+)
+from app.services.writing_score_calculator import WritingScoreCalculator
 
 
-def test_language_tool_initialization_failure_is_retried(monkeypatch):
-    reset_shared_tool(monkeypatch)
+def _line(event, **details):
+    return json.dumps({"event": event, **details}) + "\n"
+
+
+class FakeProcess:
+    next_pid = 5000
+
+    def __init__(self, _command, **_kwargs):
+        self.pid = FakeProcess.next_pid
+        FakeProcess.next_pid += 1
+        self.stdin = io.StringIO()
+        self.returncode = None
+        self.lines = []
+        self.block = threading.Event()
+        self.stdout = self._stdout()
+
+    def _stdout(self):
+        for line in self.lines:
+            yield line
+        if self.block.is_set():
+            self.block.wait()
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            if timeout is None:
+                raise AssertionError("test worker unexpectedly waited forever")
+            raise __import__("subprocess").TimeoutExpired("fake-worker", timeout)
+        return self.returncode
+
+
+def install_success_worker(monkeypatch, result=None):
+    payload = result or {
+        "available": True,
+        "error_count": 1,
+        "possible_error_count": 0,
+        "style_suggestion_count": 0,
+        "ignored_name_or_term_count": 0,
+        "errors": [{"rule_id": "TEST_RULE"}],
+        "message": "Grammar check completed.",
+    }
+
+    def create(_command, **kwargs):
+        process = FakeProcess(_command, **kwargs)
+        process.lines = [
+            _line("init_started"),
+            _line("init_completed", duration_ms=12, java_processes=[{"pid": 7001, "status": "running"}]),
+            _line("check_started"),
+            _line("check_completed", duration_ms=8, result=payload),
+            _line("worker_done", java_exit_status={"available": True, "pid": 7001, "exit_code": 0}),
+        ]
+        process.returncode = 0
+        process.stdout = iter(process.lines)
+        return process
+
+    monkeypatch.setattr("app.services.grammar_analyzer.subprocess.Popen", create)
+    return payload
+
+
+def test_successful_grammar_analysis_preserves_response_fields(monkeypatch):
+    expected = install_success_worker(monkeypatch)
+    monkeypatch.setattr(GrammarAnalyzer, "_terminate_worker", staticmethod(lambda _process: None))
+    result = GrammarAnalyzer().analyze("A sentence.")
+
+    assert result == expected
+    assert set(result) == {
+        "available", "error_count", "possible_error_count", "style_suggestion_count",
+        "ignored_name_or_term_count", "errors", "message",
+    }
+
+
+@pytest.mark.parametrize("stage", ["initialization", "check"])
+def test_timeout_returns_unavailable_and_terminates_worker(monkeypatch, stage):
+    monkeypatch.setattr("app.services.grammar_analyzer.INITIALIZATION_TIMEOUT_SECONDS", 0.03)
+    monkeypatch.setattr("app.services.grammar_analyzer.CHECK_TIMEOUT_SECONDS", 0.03)
+    process_holder = []
+
+    def create(command, **kwargs):
+        process = FakeProcess(command, **kwargs)
+        if stage == "check":
+            process.lines = [_line("init_completed", java_processes=[{"pid": 8081}])]
+        process.block.set()
+        process_holder.append(process)
+        return process
+
+    def terminate(process):
+        if process.returncode is None:
+            process.returncode = -9
+
+    monkeypatch.setattr("app.services.grammar_analyzer.subprocess.Popen", create)
+    monkeypatch.setattr(GrammarAnalyzer, "_terminate_worker", staticmethod(terminate))
+    result = GrammarAnalyzer().analyze("A sentence.")
+
+    assert result["available"] is False
+    assert result["error_count"] is None
+    assert process_holder[0].returncode == -9
+
+
+def test_concurrent_request_returns_unavailable_without_starting_second_worker(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
     calls = []
 
-    class FakeTool:
-        def check(self, _text):
-            return []
+    def blocked(self, _text):
+        calls.append(True)
+        entered.set()
+        release.wait(2)
+        return {"available": True, "errors": []}
 
-    def initialize(_language):
-        calls.append(1)
+    monkeypatch.setattr(GrammarAnalyzer, "_run_worker", blocked)
+    analyzer = GrammarAnalyzer()
+    first_result = []
+    first = threading.Thread(target=lambda: first_result.append(analyzer.analyze("first")))
+    first.start()
+    assert entered.wait(1)
+
+    second = analyzer.analyze("second")
+    assert second["available"] is False
+    assert calls == [True]
+
+    release.set()
+    first.join(2)
+    assert first_result == [{"available": True, "errors": []}]
+
+
+def test_unexpected_worker_exit_returns_unavailable_and_runs_cleanup(monkeypatch):
+    process_holder = []
+
+    def create(command, **kwargs):
+        process = FakeProcess(command, **kwargs)
+        process.returncode = 17
+        process_holder.append(process)
+        return process
+
+    cleaned = []
+    monkeypatch.setattr("app.services.grammar_analyzer.subprocess.Popen", create)
+    monkeypatch.setattr(GrammarAnalyzer, "_terminate_worker", staticmethod(lambda process: cleaned.append(process.pid)))
+    result = GrammarAnalyzer().analyze("A sentence.")
+
+    assert result["available"] is False
+    assert cleaned == [process_holder[0].pid]
+
+
+def test_lock_is_released_after_timeout_or_exception(monkeypatch):
+    calls = []
+
+    def fail_once(self, _text):
+        calls.append(True)
         if len(calls) == 1:
-            raise RuntimeError("Java did not start")
-        return FakeTool()
+            raise RuntimeError("simulated worker error")
+        return {"available": True, "errors": []}
 
-    monkeypatch.setattr("app.services.grammar_analyzer.language_tool_python.LanguageTool", initialize)
+    monkeypatch.setattr(GrammarAnalyzer, "_run_worker", fail_once)
+    analyzer = GrammarAnalyzer()
+    assert analyzer.analyze("first")["available"] is False
+    assert analyzer.analyze("second")["available"] is True
+    assert calls == [True, True]
+
+
+def test_lock_is_released_after_worker_timeout(monkeypatch):
+    monkeypatch.setattr("app.services.grammar_analyzer.INITIALIZATION_TIMEOUT_SECONDS", 0.02)
+    created = []
+
+    def create(command, **kwargs):
+        process = FakeProcess(command, **kwargs)
+        if not created:
+            process.block.set()
+        else:
+            process.lines = [
+                _line("init_completed", java_processes=[]),
+                _line("check_completed", result={"available": True, "errors": []}),
+                _line("worker_done", java_exit_status={"available": False}),
+            ]
+            process.stdout = iter(process.lines)
+            process.returncode = 0
+        created.append(process)
+        return process
+
+    def terminate(process):
+        if process.returncode is None:
+            process.returncode = -9
+
+    monkeypatch.setattr("app.services.grammar_analyzer.subprocess.Popen", create)
+    monkeypatch.setattr(GrammarAnalyzer, "_terminate_worker", staticmethod(terminate))
     analyzer = GrammarAnalyzer()
 
-    unavailable = analyzer.analyze("A sentence.")
-    recovered = analyzer.analyze("A later sentence.")
-
-    assert unavailable["available"] is False
-    assert unavailable["error_count"] is None
-    assert recovered["available"] is True
-    assert len(calls) == 2
+    assert analyzer.analyze("first")["available"] is False
+    assert analyzer.analyze("second")["available"] is True
+    assert len(created) == 2
 
 
-def test_missing_explicit_cache_allows_language_tool_downloader(monkeypatch):
-    reset_shared_tool(monkeypatch)
-    monkeypatch.delenv("LTP_JAR_DIR_PATH", raising=False)
-    instances = []
-
-    class FakeTool:
-        def __init__(self, language):
-            instances.append(language)
-
-        def check(self, _text):
-            return []
-
-    monkeypatch.setattr("app.services.grammar_analyzer.language_tool_python.LanguageTool", FakeTool)
-    assert GrammarAnalyzer().analyze("A sentence.")["available"] is True
-    assert instances == ["en-US"]
+def test_os_lock_is_nonblocking_and_released():
+    first = _AnalysisLock()
+    second = _AnalysisLock()
+    assert first.acquire() is True
+    try:
+        assert second.acquire() is False
+    finally:
+        first.release()
+    assert second.acquire() is True
+    second.release()
 
 
-def test_unavailable_grammar_does_not_break_other_analysis_scores():
-    score = WritingScoreCalculator().calculate(
-        grammar={"available": False, "error_count": None},
-        readability={"flesch_reading_ease": 80},
-        vocabulary={"vocabulary_score": 70},
-        sentence_complexity={"complexity_score": 40},
+def test_os_lock_excludes_a_separate_process():
+    code = (
+        "from app.services.grammar_analyzer import _AnalysisLock; "
+        "lock = _AnalysisLock(); acquired = lock.acquire(); "
+        "print(acquired); lock.release() if acquired else None"
     )
-
-    assert score["component_scores"]["grammar"] is None
-    assert score["writing_score"] == 71.67
-    assert "without grammar analysis" in score["message"]
-
-
-def test_spelling_names_and_technical_terms_are_review_items_not_definite_errors(monkeypatch):
-    reset_shared_tool(monkeypatch)
-    matches = [
-        SimpleNamespace(message="Possible spelling mistake", ruleId="MORFOLOGIK_RULE_EN_US", category="Typos", ruleIssueType="misspelling", offset=0, errorLength=10, context="Kubernetes", replacements=["Kubernates"]),
-        SimpleNamespace(message="Possible spelling mistake", ruleId="MORFOLOGIK_RULE_EN_US", category="Typos", ruleIssueType="misspelling", offset=11, errorLength=10, context="PostgreSQL", replacements=["Postgre SQL"]),
-        SimpleNamespace(message="Possible spelling mistake", ruleId="MORFOLOGIK_RULE_EN_US", category="Typos", ruleIssueType="misspelling", offset=22, errorLength=3, context="teh", replacements=["the"]),
-        SimpleNamespace(message="Verb agreement", ruleId="AGREEMENT", category="Grammar", ruleIssueType="grammar", offset=26, errorLength=2, context="is", replacements=["are"]),
-        SimpleNamespace(message="Consider concise wording", ruleId="STYLE_RULE", category="Style", ruleIssueType="style", offset=0, errorLength=10, context="Kubernetes", replacements=[]),
-    ]
-
-    class FakeTool:
-        def check(self, _text):
-            return matches
-
-    monkeypatch.setattr(GrammarAnalyzer, "_shared_tool", FakeTool())
-    monkeypatch.setattr(GrammarAnalyzer, "_shared_language", "en-US")
-    result = GrammarAnalyzer().analyze("Kubernetes PostgreSQL teh is", context="Professional")
-
-    assert result["error_count"] == 1
-    assert result["possible_error_count"] == 1
-    assert result["style_suggestion_count"] == 1
-    assert result["ignored_name_or_term_count"] == 2
-    assert [item["classification"] for item in result["errors"]] == [
-        "possible_error", "grammar_error", "style_suggestion"
-    ]
+    first = _AnalysisLock()
+    assert first.acquire() is True
+    try:
+        blocked = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        assert blocked.stdout.strip() == "False"
+    finally:
+        first.release()
+    released = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert released.stdout.strip() == "True"
 
 
-def test_grammar_classification_is_context_independent(monkeypatch):
-    reset_shared_tool(monkeypatch)
+def test_worker_match_conversion_keeps_classification_fields(monkeypatch):
+    from app.services.grammar_worker import _serialize_match
+
     match = SimpleNamespace(
         message="Verb agreement", ruleId="AGREEMENT", category="Grammar",
         ruleIssueType="grammar", offset=4, errorLength=2,
         context="She go", replacements=["goes"],
     )
+    result = _serialize_match(match, "She go", GrammarAnalyzer)
 
-    class FakeTool:
-        def check(self, _text):
-            return [match]
+    assert result["classification"] == "grammar_error"
+    assert result["matched_text"] == "go"
+    assert result["suggestions"] == ["goes"]
 
-    monkeypatch.setattr(GrammarAnalyzer, "_shared_tool", FakeTool())
-    monkeypatch.setattr(GrammarAnalyzer, "_shared_language", "en-US")
-    analyzer = GrammarAnalyzer()
-    general = analyzer.analyze("She go", context="General")
-    academic = analyzer.analyze("She go", context="Academic")
 
-    assert general["errors"] == academic["errors"]
-    assert general["error_count"] == academic["error_count"] == 1
+def test_worker_conversion_preserves_spelling_style_and_technical_term_rules():
+    from app.services.grammar_worker import _serialize_match
+
+    def match(text, issue_type, category, offset=0):
+        return SimpleNamespace(
+            message="Review this", ruleId="RULE", category=category,
+            ruleIssueType=issue_type, offset=offset, errorLength=len(text),
+            context=text, replacements=["suggestion"],
+        )
+
+    assert _serialize_match(match("Kubernetes", "misspelling", "Typos"), "Kubernetes", GrammarAnalyzer) is None
+    typo = _serialize_match(match("teh", "misspelling", "Typos"), "teh", GrammarAnalyzer)
+    style = _serialize_match(match("word", "style", "Style"), "word", GrammarAnalyzer)
+    assert typo["classification"] == "possible_error"
+    assert style["classification"] == "style_suggestion"
+
+
+def test_language_tool_cache_configuration_uses_built_install(monkeypatch, tmp_path):
+    from app.services.grammar_worker import _configure_language_tool_cache
+
+    cache = tmp_path / "lt-cache"
+    install = cache / "LanguageTool-6.9-SNAPSHOT"
+    install.mkdir(parents=True)
+    monkeypatch.setenv("LTP_PATH", str(cache))
+    monkeypatch.delenv("LTP_JAR_DIR_PATH", raising=False)
+    monkeypatch.delenv("WRITEWISE_LANGUAGETOOL_JAR_DIR", raising=False)
+
+    _configure_language_tool_cache()
+
+    assert os.environ["LTP_JAR_DIR_PATH"] == str(install)
 
 
 def test_professional_and_academic_scores_do_not_combine_readability_or_complexity():
@@ -156,3 +299,16 @@ def test_professional_and_academic_scores_do_not_combine_readability_or_complexi
         assert score["writing_score"] is None
         assert score["grade"] == "Not scored"
         assert score["score_scope"] == "component_estimates_only"
+
+
+def test_unavailable_grammar_does_not_break_other_analysis_scores():
+    score = WritingScoreCalculator().calculate(
+        grammar={"available": False, "error_count": None},
+        readability={"flesch_reading_ease": 80},
+        vocabulary={"vocabulary_score": 70},
+        sentence_complexity={"complexity_score": 40},
+    )
+
+    assert score["component_scores"]["grammar"] is None
+    assert score["writing_score"] == 71.67
+    assert "without grammar analysis" in score["message"]
