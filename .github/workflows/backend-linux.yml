@@ -16,8 +16,6 @@ jobs:
   backend-tests:
     name: Backend tests (Ubuntu, Python 3.12)
     runs-on: ubuntu-latest
-    env:
-      NLTK_DATA: ${{ runner.temp }}/nltk_data
 
     steps:
       - name: Check out repository
@@ -38,12 +36,16 @@ jobs:
           python -m pip install -r backend/requirements.txt
 
       - name: Download NLTK tokenizer data
+        env:
+          NLTK_DATA: ${{ runner.temp }}/nltk_data
         run: |
           mkdir -p "$NLTK_DATA"
           python -c "import nltk, os; assert nltk.download('punkt_tab', download_dir=os.environ['NLTK_DATA'], quiet=True)"
 
       - name: Run full backend test suite
         working-directory: backend
+        env:
+          NLTK_DATA: ${{ runner.temp }}/nltk_data
         run: python -m pytest -q --junitxml=../backend-test-results.xml
 
       - name: Require Linux worker integration tests to run
