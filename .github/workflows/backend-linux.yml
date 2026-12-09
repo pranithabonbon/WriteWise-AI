@@ -16,6 +16,8 @@ jobs:
   backend-tests:
     name: Backend tests (Ubuntu, Python 3.12)
     runs-on: ubuntu-latest
+    env:
+      NLTK_DATA: ${{ runner.temp }}/nltk_data
 
     steps:
       - name: Check out repository
@@ -35,6 +37,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r backend/requirements.txt
 
+      - name: Download NLTK tokenizer data
+        run: |
+          mkdir -p "$NLTK_DATA"
+          python -c "import nltk, os; assert nltk.download('punkt_tab', download_dir=os.environ['NLTK_DATA'], quiet=True)"
+
       - name: Run full backend test suite
         working-directory: backend
         run: python -m pytest -q --junitxml=../backend-test-results.xml
@@ -48,6 +55,7 @@ jobs:
           cases = [
               case for case in root.iter("testcase")
               if "test_grammar_worker_linux" in case.get("classname", "")
+              and case.get("name", "").startswith("test_linux_")
           ]
           skipped = [case.get("name", "unknown") for case in cases if case.find("skipped") is not None]
           if len(cases) != 3:

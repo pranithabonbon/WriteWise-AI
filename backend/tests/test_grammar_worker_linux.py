@@ -12,7 +12,7 @@ import pytest
 from app.services.grammar_analyzer import GrammarAnalyzer
 
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux process-group integration tests")
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="Linux process-group integration tests")
 
 
 FAKE_LANGUAGE_TOOL = r'''
@@ -54,7 +54,9 @@ class LanguageTool:
 
 def install_fake_language_tool(monkeypatch, tmp_path, mode):
     fake_package = tmp_path / "fake_package"
-    fake_package.mkdir()
+    fake_package.mkdir(exist_ok=True)
+    if not fake_package.is_dir():
+        raise NotADirectoryError(f"Expected fake package directory at {fake_package}")
     (fake_package / "language_tool_python.py").write_text(FAKE_LANGUAGE_TOOL, encoding="utf-8")
     backend_root = Path(__file__).resolve().parents[1]
     existing = os.environ.get("PYTHONPATH", "")
@@ -63,6 +65,18 @@ def install_fake_language_tool(monkeypatch, tmp_path, mode):
     monkeypatch.setenv("WRITEWISE_FAKE_LT_TRACE", str(trace_path))
     monkeypatch.setenv("WRITEWISE_FAKE_LT_MODE", mode)
     return trace_path
+
+
+def test_fake_language_tool_helper_can_reinstall_in_same_tmp_path(monkeypatch, tmp_path):
+    first_trace = install_fake_language_tool(monkeypatch, tmp_path, "init_hang")
+    package_file = tmp_path / "fake_package" / "language_tool_python.py"
+    package_file.write_text("stale contents", encoding="utf-8")
+
+    second_trace = install_fake_language_tool(monkeypatch, tmp_path, "success")
+
+    assert first_trace == second_trace
+    assert package_file.read_text(encoding="utf-8") == FAKE_LANGUAGE_TOOL
+    assert os.environ["WRITEWISE_FAKE_LT_MODE"] == "success"
 
 
 def read_trace(path):
@@ -90,6 +104,7 @@ def assert_process_group_gone(pgid):
     pytest.fail(f"orphan process-group members remain: {live_members}")
 
 
+@linux_only
 def test_linux_worker_starts_successfully_and_java_child_shares_its_group(monkeypatch, tmp_path):
     trace_path = install_fake_language_tool(monkeypatch, tmp_path, "success")
     result = GrammarAnalyzer().analyze("A sentence.")
@@ -102,6 +117,7 @@ def test_linux_worker_starts_successfully_and_java_child_shares_its_group(monkey
     assert_process_group_gone(trace["worker_pgid"])
 
 
+@linux_only
 def test_linux_initialization_timeout_kills_group_and_releases_lock(monkeypatch, tmp_path):
     trace_path = install_fake_language_tool(monkeypatch, tmp_path, "init_hang")
     monkeypatch.setattr("app.services.grammar_analyzer.INITIALIZATION_TIMEOUT_SECONDS", 1.5)
@@ -115,6 +131,7 @@ def test_linux_initialization_timeout_kills_group_and_releases_lock(monkeypatch,
     assert GrammarAnalyzer().analyze("A later sentence.")["available"] is True
 
 
+@linux_only
 def test_linux_check_timeout_kills_group_and_releases_lock(monkeypatch, tmp_path):
     trace_path = install_fake_language_tool(monkeypatch, tmp_path, "check_hang")
     monkeypatch.setattr("app.services.grammar_analyzer.CHECK_TIMEOUT_SECONDS", 1.5)
