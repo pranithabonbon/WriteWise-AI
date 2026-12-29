@@ -1,3 +1,4 @@
+import { locateRange, replaceRange } from "../utils/grammar";
 import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
@@ -158,13 +159,7 @@ export default function Home() {
     }
 
     function locateFinding(error) {
-        const start = Number(error.offset);
-        const length = Number(error.length);
-        if (!Number.isInteger(start) || !Number.isInteger(length) || start < 0 || length < 1 || start + length > analysisText.length) return null;
-        const shift = correctionEdits.reduce((total, edit) => total + (edit.offset < start ? edit.replacement.length - edit.length : 0), 0);
-        const correctedRange = { start: start + shift, end: start + shift + length };
-        if (correctionEdits.some((edit) => edit.offset === start || (start < edit.offset + edit.length && start + length > edit.offset))) return null;
-        return correctedRange;
+        return manualEdit ? null : locateRange(error, analysisText, text, correctionEdits);
     }
 
     function selectFinding(error) {
@@ -177,11 +172,10 @@ export default function Home() {
 
     function applyCorrection(error, replacement) {
         const range = locateFinding(error);
-        if (!range || manualEdit || typeof replacement !== "string") return;
-        const originalStart = Number(error.offset);
-        const incorrect = analysisText.slice(originalStart, originalStart + Number(error.length));
-        if (!incorrect || text.slice(range.start, range.end) !== incorrect || (error.context && !error.context.includes(incorrect))) return;
-        const updated = `${text.slice(0, range.start)}${replacement}${text.slice(range.end)}`;
+        const updated = replaceRange(text, range, error, replacement);
+        if (updated === null) return;
+        const originalStart = error.offset;
+        const incorrect = error.matched_text;
         setUndoStack((stack) => [...stack, text]);
         setCorrectionEdits((edits) => [...edits, { offset: originalStart, length: Number(error.length), replacement }]);
         setText(updated);
@@ -354,7 +348,7 @@ export default function Home() {
 
             {analysis && <>
                 {text !== analysisText && <div className="alert alert-info" role="status">Your writing has changed since this analysis. Findings are read-only until you analyze again.</div>}
-                <AnalysisDashboard result={analysis} sourceText={analysisText} canCorrect={!manualEdit} onSelectFinding={selectFinding} onApplyCorrection={applyCorrection} onReanalyze={handleAnalyze} isAnalyzing={isAnalyzing} onSave={handleSaveAnalysis} isSaving={isSavingAnalysis} isSaved={Boolean(savedAnalysisId)} saveMessage={savedAnalysisId ? "This analysis is saved in your writing history." : saveError} />
+                <AnalysisDashboard result={analysis} sourceText={analysisText} canCorrect={!manualEdit} locateFinding={locateFinding} onSelectFinding={selectFinding} onApplyCorrection={applyCorrection} onReanalyze={handleAnalyze} isAnalyzing={isAnalyzing} onSave={handleSaveAnalysis} isSaving={isSavingAnalysis} isSaved={Boolean(savedAnalysisId)} saveMessage={savedAnalysisId ? "This analysis is saved in your writing history." : saveError} />
             </>}
 
             {result && (

@@ -83,3 +83,78 @@ def test_analysis_route_with_real_sdk_and_mock_transport(monkeypatch):
     assert result.status_code == 200
     assert result.json["grammar"]["error_count"] == 1
     assert {"score", "readability", "vocabulary", "sentence_complexity"} <= result.json.keys()
+
+
+PARAGRAPH = (
+    "Me and my friends was planning to visit the libary yesterday. "
+    "But we didnt went because it was raining heavily. Their was also many people "
+    "waiting outside. I think we should of checked the weather before leaving."
+)
+
+
+def edit(phrase, *suggestions, kind="grammar", occurrence=1):
+    return dict(issue(kind, phrase, occurrence), suggestions=list(suggestions))
+
+
+def test_paragraph_scored_once_per_independent_edit(provider):
+    provider.return_value = response(
+        edit("Me and my friends", "My friends and I"),
+        edit("was", "were"), edit("was", "were"),
+        edit("my friends was", "my friends were"),
+        edit("libary", "library", kind="misspelling"),
+        edit("didnt went", "didn't go"),
+        edit("didnt", "didn't", kind="misspelling"),
+        edit("Their", "There"), edit("was", "were", occurrence=3),
+        edit("many people", "much people"), edit("should of", "should have"),
+        edit("raining", "raining", "", "  ", kind="style"),
+    )
+    result = GrammarAnalyzer().analyze(PARAGRAPH)
+    assert result["error_count"] == 6
+    assert result["possible_error_count"] == 1
+    assert result["style_suggestion_count"] == 0
+    corrected = PARAGRAPH
+    for error in reversed(result["errors"]):
+        start = error["offset"]
+        end = start + error["length"]
+        assert corrected[start:end] == error["matched_text"]
+        corrected = corrected[:start] + error["suggestions"][0] + corrected[end:]
+    assert corrected == (
+        "My friends and I were planning to visit the library yesterday. "
+        "But we didn't go because it was raining heavily. There were also many people "
+        "waiting outside. I think we should have checked the weather before leaving."
+    )
+
+
+def test_bad_spans_and_suggestions_do_not_discard_good_edits(provider):
+    provider.return_value = response(
+        edit("cat", "dog"), edit("sits", "sit", occurrence=2),
+        edit("missing", "absent"), edit("here", "   ", "here", " here "),
+        edit("sits"), edit(" sits ", "", "sits", " sit ", "sit", "bad\nedit"),
+    )
+    result = GrammarAnalyzer().analyze("  Two cats sits here.")
+    assert result["error_count"] == 1
+    error, = result["errors"]
+    assert (error["offset"], error["length"], error["matched_text"]) == (11, 4, "sits")
+    assert error["suggestions"] == ["sit"]
+
+
+@pytest.mark.parametrize("phrase", ["many people", "several children", "few books"])
+def test_preserve_correct_plural_phrases(provider, phrase):
+    provider.return_value = response(edit(phrase, "much " + phrase.split()[1]))
+    assert GrammarAnalyzer().analyze("I saw " + phrase + ".")["errors"] == []
+
+
+def test_plural_filter_preserves_spelling_corrections(provider):
+    provider.return_value = response(edit("many freinds", "many friends", kind="misspelling"))
+    result = GrammarAnalyzer().analyze("I have many freinds.")
+    assert result["possible_error_count"] == 1
+    assert result["errors"][0]["suggestions"] == ["many friends"]
+
+
+def test_partial_overlap_priority_and_adjacent_ranges(provider):
+    provider.return_value = response(
+        edit("go home", "head home", kind="style"),
+        edit("She go", "She goes"), edit("home", "back", kind="style"),
+    )
+    result = GrammarAnalyzer().analyze("She go home.")
+    assert [item["matched_text"] for item in result["errors"]] == ["She go", "home"]

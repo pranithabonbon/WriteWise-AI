@@ -5,7 +5,7 @@ import VocabularySection from "./VocabularySection.jsx";
 import SentenceComplexitySection from "./SentenceComplexitySection.jsx";
 import RecommendationsSection from "./RecommendationsSection.jsx";
 
-export default function AnalysisDashboard({ result, sourceText, canCorrect, onSelectFinding, onApplyCorrection, onReanalyze, isAnalyzing, onSave, isSaving, isSaved, saveMessage }) {
+export default function AnalysisDashboard({ result, sourceText, canCorrect, locateFinding, onSelectFinding, onApplyCorrection, onReanalyze, isAnalyzing, onSave, isSaving, isSaved, saveMessage }) {
     return (
         <section className="ww-dashboard mb-4" aria-labelledby="analysis-title" aria-live="polite">
             <div className="mb-3">
@@ -20,7 +20,7 @@ export default function AnalysisDashboard({ result, sourceText, canCorrect, onSe
                 {saveMessage && <p className="small text-success mt-2 mb-0" role="status">{saveMessage}</p>}
             </div>
             <ScoreOverview score={result.score} />
-            <GrammarFindings grammar={result.grammar} sourceText={sourceText} canCorrect={canCorrect} onSelectFinding={onSelectFinding} onApplyCorrection={onApplyCorrection} onReanalyze={onReanalyze} isAnalyzing={isAnalyzing} />
+            <GrammarFindings grammar={result.grammar} sourceText={sourceText} canCorrect={canCorrect} locateFinding={locateFinding} onSelectFinding={onSelectFinding} onApplyCorrection={onApplyCorrection} onReanalyze={onReanalyze} isAnalyzing={isAnalyzing} />
             <ReadabilitySection data={result.readability?.readability} />
             <VocabularySection data={result.vocabulary?.vocabulary} />
             <SentenceComplexitySection data={result.sentence_complexity?.sentence_complexity} />

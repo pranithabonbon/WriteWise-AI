@@ -1,3 +1,4 @@
+import { sourceRange, replacements } from "../utils/grammar";
 import { useState } from "react";
 
 const DISPLAY_LIMIT = 30;
@@ -10,7 +11,7 @@ const GROUPS = [
 function HighlightedContext({ error, sourceText }) {
     const start = Number(error.offset);
     const length = Number(error.length);
-    if (!Number.isInteger(start) || !Number.isInteger(length) || start < 0 || length < 1 || start >= sourceText.length) {
+    if (!sourceRange(error, sourceText)) {
         return <p className="ww-context mb-2">{error.context || "Context unavailable."}</p>;
     }
     const from = Math.max(0, start - 45);
@@ -18,7 +19,7 @@ function HighlightedContext({ error, sourceText }) {
     return <p className="ww-context mb-2">{from > 0 ? "…" : ""}{sourceText.slice(from, start)}<mark>{sourceText.slice(start, start + length)}</mark>{sourceText.slice(start + length, to)}{to < sourceText.length ? "…" : ""}</p>;
 }
 
-export default function GrammarFindings({ grammar = {}, sourceText = "", canCorrect = false, onSelectFinding, onApplyCorrection, onReanalyze, isAnalyzing }) {
+export default function GrammarFindings({ grammar = {}, sourceText = "", canCorrect = false, locateFinding, onSelectFinding, onApplyCorrection, onReanalyze, isAnalyzing }) {
     const errors = Array.isArray(grammar.errors) ? grammar.errors : [];
     const [showAll, setShowAll] = useState(false);
     const visible = showAll ? errors : errors.slice(0, DISPLAY_LIMIT);
@@ -50,14 +51,24 @@ export default function GrammarFindings({ grammar = {}, sourceText = "", canCorr
                                 <h4 className="h6 mb-1">{title} <span className="text-secondary fw-normal">({groupErrors.length})</span></h4>
                                 <p className="small text-secondary mb-2">{description}</p>
                                 <div className="d-grid gap-2">
-                                    {groupErrors.map((error, index) => <div className={`ww-error ww-error-${classification}${canCorrect ? " ww-error-interactive" : ""}`} key={`${error.rule_id || "error"}-${error.offset ?? index}-${index}`}>
-                                        <button className="ww-finding-button fw-semibold mb-2" type="button" onClick={() => onSelectFinding?.(error)} disabled={!canCorrect || !Number.isInteger(Number(error.offset)) || !Number.isInteger(Number(error.length))}>
-                                            {error.message || "Writing issue detected."}{canCorrect && <span className="small text-secondary ms-2">Locate in text</span>}
-                                        </button>
-                                        {(error.rule_id || error.category) && <p className="small text-secondary mb-2">{[error.rule_id, error.category].filter(Boolean).join(" · ")}</p>}
-                                        <HighlightedContext error={error} sourceText={sourceText} />
-                                        {Array.isArray(error.suggestions) && error.suggestions.length > 0 && <div className="small"><span className="fw-semibold d-block mb-1">Possible replacements</span><div className="d-flex flex-wrap gap-2">{error.suggestions.map((suggestion, suggestionIndex) => <button className="btn btn-outline-success btn-sm" type="button" key={`${suggestion}-${suggestionIndex}`} onClick={() => onApplyCorrection?.(error, suggestion)} disabled={!canCorrect}>{suggestion}</button>)}</div></div>}
-                                    </div>)}
+                                    {groupErrors.map((error, index) => {
+                                        const active = canCorrect && Boolean(locateFinding?.(error));
+                                        const options = replacements(error);
+                                        return <div className={`ww-error ww-error-${classification}${active ? " ww-error-interactive" : ""}`} key={`${error.offset}-${index}`}>
+                                            <button className="ww-finding-button fw-semibold mb-2" type="button" onClick={() => onSelectFinding?.(error)} disabled={!active}>
+                                                {error.message || "Writing issue detected."}
+                                                {active && <span className="small text-secondary ms-2">Locate in text</span>}
+                                            </button>
+                                            <HighlightedContext error={error} sourceText={sourceText} />
+                                            {canCorrect && !active && <p className="small text-secondary mb-0">Analyze again to review this passage.</p>}
+                                            {options.length > 0 && (!canCorrect || active) && <div className="small">
+                                                <span className="fw-semibold d-block mb-1">{active ? "Apply correction" : "Possible replacements"}</span>
+                                                <div className="d-flex flex-wrap gap-2">{options.map(suggestion =>
+                                                    <button className="btn btn-outline-success btn-sm" type="button" key={suggestion} onClick={() => onApplyCorrection?.(error, suggestion)} disabled={!active}>{suggestion}</button>
+                                                )}</div>
+                                            </div>}
+                                        </div>;
+                                    })}
                                 </div>
                             </section>;
                         })}
