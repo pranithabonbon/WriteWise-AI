@@ -39,6 +39,8 @@ class LanguageTool:
             stream.flush()
         if MODE == "init_hang":
             time.sleep(90)
+        if MODE == "init_error":
+            raise RuntimeError("simulated initialization failure")
 
     def check(self, text):
         if MODE == "check_hang":
@@ -105,7 +107,7 @@ def assert_process_group_gone(pgid):
 
 
 @linux_only
-def test_linux_worker_starts_successfully_and_java_child_shares_its_group(monkeypatch, tmp_path):
+def test_linux_worker_emits_startup_diagnostics_and_java_child_shares_group(monkeypatch, tmp_path, caplog):
     trace_path = install_fake_language_tool(monkeypatch, tmp_path, "success")
     result = GrammarAnalyzer().analyze("A sentence.")
     trace = read_trace(trace_path)
@@ -114,6 +116,27 @@ def test_linux_worker_starts_successfully_and_java_child_shares_its_group(monkey
     assert result["errors"] == []
     assert trace["worker_pgid"] == trace["worker_pid"]
     assert trace["java_pgid"] == trace["worker_pgid"]
+    logged = caplog.text
+    for event in (
+        "worker_started", "python_imports_completed", "cache_path_resolved",
+        "cached_install_verified", "java_executable_located", "init_started",
+        "language_tool_constructor_started", "language_tool_constructor_completed",
+        "java_processes_collected", "check_started", "check_completed",
+    ):
+        assert event in logged
+    assert "elapsed_ms" in logged
+    assert_process_group_gone(trace["worker_pgid"])
+
+
+@linux_only
+def test_linux_initialization_failure_is_logged_and_process_group_is_cleaned(monkeypatch, tmp_path, caplog):
+    trace_path = install_fake_language_tool(monkeypatch, tmp_path, "init_error")
+    result = GrammarAnalyzer().analyze("PRIVATE USER TEXT")
+    trace = read_trace(trace_path)
+
+    assert result["available"] is False
+    assert "LanguageTool constructor failed" in caplog.text
+    assert "PRIVATE USER TEXT" not in caplog.text
     assert_process_group_gone(trace["worker_pgid"])
 
 

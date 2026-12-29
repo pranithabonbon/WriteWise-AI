@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import psutil
+from flask import current_app, has_app_context
 
 if os.name == "nt":
     import msvcrt
@@ -126,15 +127,35 @@ class GrammarAnalyzer:
         if context not in WRITING_CONTEXTS:
             raise ValueError("Unsupported writing context.")
 
+        if has_app_context():
+            engine = current_app.config.get("GRAMMAR_ENGINE", "languagetool")
+            if engine == "gemini":
+                try:
+                    from app.services.gemini_grammar import check
+                    return check(text, current_app.config, self._likely_name_or_technical_term)
+                except Exception as error:
+                    code = getattr(error, "code", None)
+                    logger.error("Gemini grammar failed (exception_type=%s, status=%s)",
+                                 type(error).__name__, code if isinstance(code, int) else None)
+                    return unavailable_result()
+            if engine != "languagetool":
+                logger.error("Unsupported GRAMMAR_ENGINE")
+                return unavailable_result()
+
         guard = _AnalysisLock()
-        if not guard.acquire():
+        try:
+            acquired = guard.acquire()
+        except OSError as error:
+            logger.error("LanguageTool lock failed (errno=%s)", error.errno)
+            return unavailable_result()
+        if not acquired:
             logger.warning("LanguageTool worker busy; returning grammar unavailable")
             return unavailable_result()
 
         try:
             return self._run_worker(text)
-        except Exception:
-            logger.exception("LanguageTool worker failed unexpectedly")
+        except Exception as error:
+            logger.error("LanguageTool worker failed unexpectedly (%s)", type(error).__name__)
             return unavailable_result()
         finally:
             guard.release()
@@ -148,7 +169,7 @@ class GrammarAnalyzer:
             command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=None,
+            stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
             **creation_options,
@@ -166,6 +187,7 @@ class GrammarAnalyzer:
         stage = "initialization"
         deadline = time.monotonic() + INITIALIZATION_TIMEOUT_SECONDS
         java_pids = []
+        observed_java_pids = set()
         final_result = None
         try:
             process.stdin.write(json.dumps({"text": text, "language": self.language}) + "\n")
@@ -179,6 +201,26 @@ class GrammarAnalyzer:
                 except queue.Empty:
                     if process.poll() is not None:
                         raise RuntimeError(f"LanguageTool worker exited unexpectedly (exit_code={process.returncode})")
+                    try:
+                        children = psutil.Process(process.pid).children(recursive=True)
+                        java_processes = []
+                        for child in children:
+                            try:
+                                name = child.name().lower()
+                                if "java" in name:
+                                    java_processes.append({
+                                        "pid": child.pid, "name": name,
+                                        "status": child.status(), "ppid": child.ppid(),
+                                    })
+                            except psutil.Error:
+                                continue
+                        new_java = [item for item in java_processes if item["pid"] not in observed_java_pids]
+                        if new_java:
+                            observed_java_pids.update(item["pid"] for item in new_java)
+                            logger.info("LanguageTool Java process observed during startup (worker_pid=%s, java_processes=%s)",
+                                        process.pid, new_java)
+                    except psutil.Error:
+                        pass
                     continue
                 if line is None:
                     if process.poll() is not None:
@@ -186,6 +228,25 @@ class GrammarAnalyzer:
                     continue
                 event = json.loads(line)
                 event_type = event.get("event")
+                if event_type in {
+                    "worker_started", "python_imports_completed", "cache_path_resolved",
+                    "cached_install_verified", "java_executable_located",
+                    "language_tool_constructor_started", "language_tool_constructor_completed",
+                    "java_processes_collected", "check_started", "check_completed",
+                }:
+                    # Log only startup metadata. In particular, never log the
+                    # check result, which may contain user supplied text.
+                    safe_fields = (
+                        "elapsed_ms", "duration_ms", "java_tool_options_present",
+                        "jar_exists", "language_resources_exist", "java_found", "java_version", "java_processes",
+                    )
+                    details = {key: event[key] for key in safe_fields if key in event}
+                    if event_type == "java_executable_located" and details.get("java_found") is False:
+                        logger.warning("LanguageTool initialization: Java missing from PATH")
+                    if event_type == "cached_install_verified" and details.get("jar_exists") is False:
+                        logger.warning("LanguageTool server JAR missing; initialization may require download")
+                    logger.info("LanguageTool worker stage (event=%s, worker_pid=%s, details=%s)",
+                                event_type, process.pid, details)
                 if event_type == "init_started":
                     logger.info("LanguageTool initialization started (worker_pid=%s)", process.pid)
                 elif event_type == "init_completed":
@@ -213,9 +274,9 @@ class GrammarAnalyzer:
                         java_pids = [item.get("pid") for item in failed_java if item.get("pid")]
                         process.grammar_java_pids = java_pids
                     logger.error(
-                        "LanguageTool %s failed (exception_type=%s, detail=%s, traceback=%s, java_pids=%s, java_exit_status=%s)",
-                        event.get("stage"), event.get("exception_type"), event.get("detail"),
-                        event.get("traceback"), java_pids, event.get("java_exit_status"),
+                        "LanguageTool %s failed (exception_type=%s, java_pids=%s, observed_java_processes=%s, java_exit_status=%s)",
+                        event.get("stage"), event.get("exception_type"), java_pids, sorted(observed_java_pids),
+                        event.get("java_exit_status"),
                     )
                     try:
                         process.wait(timeout=TERMINATION_GRACE_SECONDS)
@@ -230,11 +291,14 @@ class GrammarAnalyzer:
             if process.returncode != 0:
                 logger.error("LanguageTool worker exited after result (exit_code=%s)", process.returncode)
                 return unavailable_result()
-            return final_result if isinstance(final_result, dict) else unavailable_result()
+            if not isinstance(final_result, dict):
+                logger.error("LanguageTool worker returned no result")
+                return unavailable_result()
+            return final_result
         except (TimeoutError, RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
             logger.error(
-                "LanguageTool %s failed (worker_pid=%s, worker_exit_code=%s, java_pids=%s, detail=%s)",
-                stage, process.pid, process.poll(), java_pids, error,
+                "LanguageTool %s failed (worker_pid=%s, worker_exit_code=%s, java_pids=%s, observed_java_pids=%s, detail=%s)",
+                stage, process.pid, process.poll(), java_pids, sorted(observed_java_pids), type(error).__name__,
             )
             self._terminate_worker(process)
             return unavailable_result()

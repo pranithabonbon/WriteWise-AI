@@ -286,6 +286,23 @@ def test_language_tool_cache_configuration_uses_built_install(monkeypatch, tmp_p
     assert os.environ["LTP_JAR_DIR_PATH"] == str(install)
 
 
+def test_worker_install_verification_reports_jar_and_embedded_language_resources(tmp_path):
+    import zipfile
+    from app.services.grammar_worker import _verify_install
+
+    install = tmp_path / "LanguageTool-test"
+    install.mkdir()
+    jar = install / "languagetool-server.jar"
+    with zipfile.ZipFile(jar, "w") as archive:
+        archive.writestr("org/languagetool/resource/en/test.txt", "resource")
+
+    resolved_jar, jar_exists, resources_exist = _verify_install(install)
+
+    assert resolved_jar == jar
+    assert jar_exists is True
+    assert resources_exist is True
+
+
 def test_professional_and_academic_scores_do_not_combine_readability_or_complexity():
     calculator = WritingScoreCalculator()
     inputs = {

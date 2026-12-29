@@ -31,6 +31,7 @@ class Config:
     MONGODB_TIMEOUT_MS = int(os.getenv("MONGODB_TIMEOUT_MS", "5000"))
     ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+    GRAMMAR_ENGINE = os.getenv("GRAMMAR_ENGINE", "languagetool").strip().lower()
     LLM_PROVIDER = os.getenv("LLM_PROVIDER", "anthropic")
     LLM_MODEL = os.getenv("LLM_MODEL", "")
     LLM_FALLBACK_MODEL = os.getenv("LLM_FALLBACK_MODEL", "")

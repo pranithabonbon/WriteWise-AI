@@ -2,7 +2,7 @@ import { useState } from "react";
 
 const DISPLAY_LIMIT = 30;
 const GROUPS = [
-    ["grammar_error", "Grammar Errors", "Likely rule-based grammar or punctuation issues."],
+    ["grammar_error", "Grammar Errors", "Likely grammar or punctuation issues."],
     ["possible_error", "Possible Errors", "Review spelling and terminology carefully; names and specialist terms can be misidentified."],
     ["style_suggestion", "Style Suggestions", "Optional suggestions. Keep the original when it better fits your voice or context."],
 ];
