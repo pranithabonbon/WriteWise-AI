@@ -3,7 +3,7 @@ import axios from "axios";
 
 const defaultApiBaseUrl = import.meta.env.DEV
     ? "/api"
-    : "https://writewise-ai-oz38.onrender.com/api";
+    : "https://writewise-ai-1-5miq.onrender.com/api";
 
 const configuredApiBaseUrl =
     import.meta.env.VITE_API_BASE_URL || defaultApiBaseUrl;
