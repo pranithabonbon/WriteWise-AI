@@ -230,7 +230,7 @@ class GrammarAnalyzer:
                 event_type = event.get("event")
                 if event_type in {
                     "worker_started", "python_imports_completed", "cache_path_resolved",
-                    "cached_install_verified", "java_executable_located",
+                    "cached_install_verified", "java_executable_located", "init_started",
                     "language_tool_constructor_started", "language_tool_constructor_completed",
                     "java_processes_collected", "check_started", "check_completed",
                 }:
@@ -247,9 +247,7 @@ class GrammarAnalyzer:
                         logger.warning("LanguageTool server JAR missing; initialization may require download")
                     logger.info("LanguageTool worker stage (event=%s, worker_pid=%s, details=%s)",
                                 event_type, process.pid, details)
-                if event_type == "init_started":
-                    logger.info("LanguageTool initialization started (worker_pid=%s)", process.pid)
-                elif event_type == "init_completed":
+                if event_type == "init_completed":
                     java_processes = event.get("java_processes", [])
                     logger.info(
                         "LanguageTool initialization completed (duration_ms=%s, worker_pid=%s, java_processes=%s)",

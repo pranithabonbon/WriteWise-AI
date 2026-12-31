@@ -1,6 +1,7 @@
 """Linux process-group integration coverage for the real worker launcher."""
 
 import json
+import logging
 import os
 import sys
 import time
@@ -108,6 +109,7 @@ def assert_process_group_gone(pgid):
 
 @linux_only
 def test_linux_worker_emits_startup_diagnostics_and_java_child_shares_group(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="app.services.grammar_analyzer")
     trace_path = install_fake_language_tool(monkeypatch, tmp_path, "success")
     result = GrammarAnalyzer().analyze("A sentence.")
     trace = read_trace(trace_path)
@@ -123,7 +125,7 @@ def test_linux_worker_emits_startup_diagnostics_and_java_child_shares_group(monk
         "language_tool_constructor_started", "language_tool_constructor_completed",
         "java_processes_collected", "check_started", "check_completed",
     ):
-        assert event in logged
+        assert f"event={event}," in logged
     assert "elapsed_ms" in logged
     assert_process_group_gone(trace["worker_pgid"])
 
